@@ -1,0 +1,39 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Package EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --onefile --windowed ^
+            --name "XT3_AI_Retouch" ^
+            --collect-all mediapipe ^
+            --collect-all customtkinter ^
+            --collect-all rawpy ^
+            app.py
+
+      - name: Upload EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XT3_AI_Retouch_Windows
+          path: dist/XT3_AI_Retouch.exe
