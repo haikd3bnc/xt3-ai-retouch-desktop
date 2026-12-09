@@ -1,5 +1,4 @@
 import os
-import sys
 import glob
 import urllib.request
 import threading
@@ -8,7 +7,6 @@ import customtkinter as ctk
 import rawpy
 import cv2
 import numpy as np
-import mediapipe as mp
 import onnxruntime as ort
 from PIL import Image
 from pillow_lut import load_cube_file
@@ -16,11 +14,14 @@ from pillow_lut import load_cube_file
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-# Lưu model AI trong thư mục AppData của Windows để không phải tải lại
 MODEL_DIR = os.path.join(os.getenv("LOCALAPPDATA", "."), "XT3_AI_Retouch", "models")
 os.makedirs(MODEL_DIR, exist_ok=True)
+
 GFPGAN_MODEL_PATH = os.path.join(MODEL_DIR, "GFPGANv1.4.onnx")
 GFPGAN_URL = "https://huggingface.co/hacksider/deep-live-cam/resolve/main/GFPGANv1.4.onnx"
+
+YUNET_MODEL_PATH = os.path.join(MODEL_DIR, "face_detection_yunet_2023mar.onnx")
+YUNET_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 
 
 class GFPGANOnnx:
@@ -33,14 +34,12 @@ class GFPGANOnnx:
         self.active_device = self.session.get_providers()[0]
 
     def enhance_face(self, face_bgr):
-        # Resize về chuẩn đầu vào 512x512 của GFPGAN
         orig_h, orig_w = face_bgr.shape[:2]
         img = cv2.resize(face_bgr, (512, 512), interpolation=cv2.INTER_LANCZOS4)
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         img = (img - 0.5) / 0.5
         img = np.transpose(img, (2, 0, 1))[np.newaxis, :, :, :]
 
-        # Chạy suy luận AI trên GPU
         output = self.session.run(None, {self.input_name: img})[0][0]
         output = np.transpose(output, (1, 2, 0))
         output = np.clip((output * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
@@ -61,10 +60,7 @@ class XT3RetouchApp(ctk.CTk):
         self.lut_path = ""
         self.is_running = False
         self.gfpgan = None
-
-        self.mp_face = mp.solutions.face_detection.FaceDetection(
-            model_selection=1, min_detection_confidence=0.5
-        )
+        self.face_detector = None
 
         self._build_ui()
         threading.Thread(target=self._init_ai_engine, daemon=True).start()
@@ -79,7 +75,6 @@ class XT3RetouchApp(ctk.CTk):
         )
         self.lbl_gpu.pack(pady=(0, 15))
 
-        # Chọn thư mục
         folder_frame = ctk.CTkFrame(self)
         folder_frame.pack(fill="x", padx=25, pady=5)
 
@@ -101,7 +96,6 @@ class XT3RetouchApp(ctk.CTk):
         self.lbl_lut = ctk.CTkLabel(folder_frame, text="Mặc định: Màu trong trẻo Fujifilm", text_color="#888888", anchor="w")
         self.lbl_lut.grid(row=2, column=1, sticky="w")
 
-        # Thanh trượt thông số
         param_frame = ctk.CTkFrame(self)
         param_frame.pack(fill="x", padx=25, pady=12)
 
@@ -110,7 +104,6 @@ class XT3RetouchApp(ctk.CTk):
         self.slider_denoise = self._add_slider(param_frame, 2, "Khử nhiễu ISO cao (X-Trans):", 30)
         self.slider_lut = self._add_slider(param_frame, 3, "Cường độ áp màu (LUT/Film):", 75)
 
-        # Progress & Run
         self.progress = ctk.CTkProgressBar(self, width=730)
         self.progress.set(0)
         self.progress.pack(pady=(10, 5))
@@ -135,9 +128,22 @@ class XT3RetouchApp(ctk.CTk):
 
     def _init_ai_engine(self):
         try:
+            if not os.path.exists(YUNET_MODEL_PATH):
+                self.after(0, lambda: self.lbl_status.configure(text="Đang tải model nhận diện khuôn mặt YuNet..."))
+                urllib.request.urlretrieve(YUNET_URL, YUNET_MODEL_PATH)
+
             if not os.path.exists(GFPGAN_MODEL_PATH):
                 self.after(0, lambda: self.lbl_status.configure(text="Đang tải trọng số AI GFPGAN v1.4 (~330MB) cho lần đầu..."))
                 urllib.request.urlretrieve(GFPGAN_URL, GFPGAN_MODEL_PATH)
+
+            self.face_detector = cv2.FaceDetectorYN.create(
+                model=YUNET_MODEL_PATH,
+                config="",
+                input_size=(320, 320),
+                score_threshold=0.65,
+                nms_threshold=0.3,
+                top_k=5000
+            )
 
             self.gfpgan = GFPGANOnnx(GFPGAN_MODEL_PATH)
             is_cuda = "CUDA" in self.gfpgan.active_device
@@ -208,23 +214,30 @@ class XT3RetouchApp(ctk.CTk):
         return cv2.cvtColor(cv2.merge((l_final, a, b)), cv2.COLOR_LAB2BGR)
 
     def _ai_gfpgan_faces(self, img_bgr, strength):
-        if strength <= 0 or self.gfpgan is None:
+        if strength <= 0 or self.gfpgan is None or self.face_detector is None:
             return img_bgr
-        h, w, _ = img_bgr.shape
-        results = self.mp_face.process(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
-        if not results.detections:
+
+        h, w = img_bgr.shape[:2]
+        # Thu nhỏ ảnh xuống cạnh dài tối đa 1280px để dò mặt nhanh và chính xác
+        scale = min(1.0, 1280.0 / max(h, w))
+        det_w, det_h = int(w * scale), int(h * scale)
+        small_img = cv2.resize(img_bgr, (det_w, det_h))
+
+        self.face_detector.setInputSize((det_w, det_h))
+        _, faces = self.face_detector.detect(small_img)
+
+        if faces is None:
             return img_bgr
 
         out = img_bgr.copy()
-        for det in results.detections:
-            bbox = det.location_data.relative_bounding_box
-            # Mở rộng khung mặt thêm 25% để lấy trọn trán, cằm và tóc mai
-            pad_w = bbox.width * 0.25
-            pad_h = bbox.height * 0.28
-            x1 = max(0, int((bbox.xmin - pad_w) * w))
-            y1 = max(0, int((bbox.ymin - pad_h) * h))
-            x2 = min(w, int((bbox.xmin + bbox.width + pad_w) * w))
-            y2 = min(h, int((bbox.ymin + bbox.height + pad_h * 0.7) * h))
+        for face in faces:
+            fx, fy, fw, fh = (face[:4] / scale).astype(int)
+            pad_w = int(fw * 0.25)
+            pad_h = int(fh * 0.28)
+            x1 = max(0, fx - pad_w)
+            y1 = max(0, fy - pad_h)
+            x2 = min(w, fx + fw + pad_w)
+            y2 = min(h, fy + fh + int(pad_h * 0.7))
 
             roi = out[y1:y2, x1:x2]
             if roi.size == 0:
@@ -232,7 +245,6 @@ class XT3RetouchApp(ctk.CTk):
 
             enhanced_roi = self.gfpgan.enhance_face(roi)
 
-            # Tạo mặt nạ hòa trộn viền mềm (Feather mask) để không lộ vết cắt
             rh, rw = roi.shape[:2]
             mask = np.zeros((rh, rw), dtype=np.float32)
             cv2.ellipse(mask, (rw // 2, rh // 2), (int(rw * 0.44), int(rh * 0.46)), 0, 0, 360, 1.0, -1)
