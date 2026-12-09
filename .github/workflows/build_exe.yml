@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows EXE (CUDA AI)
 
 on:
   push:
@@ -26,14 +26,15 @@ jobs:
       - name: Package EXE with PyInstaller
         run: |
           pyinstaller --noconfirm --onefile --windowed ^
-            --name "XT3_AI_Retouch" ^
+            --name "XT3_AI_Retouch_GPU" ^
             --collect-all mediapipe ^
             --collect-all customtkinter ^
             --collect-all rawpy ^
+            --collect-all onnxruntime ^
             app.py
 
       - name: Upload EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: XT3_AI_Retouch_Windows
-          path: dist/XT3_AI_Retouch.exe
+          name: XT3_AI_Retouch_GPU_Windows
+          path: dist/XT3_AI_Retouch_GPU.exe
